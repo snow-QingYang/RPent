@@ -57,6 +57,7 @@ class RLDXSkill:
         self._video_fps = int(os.environ.get("RLDX_VIDEO_FPS", "20"))
         self._video_idx = 0  # cmd counter for cmd_NN.mp4 naming
         self._frames = None  # list of HxWx3 uint8 for the current run() call
+        self.grasp_rgb_frames: list[dict[str, np.ndarray]] = []
 
     def _load(self):
         if self._vdi is not None:
@@ -226,6 +227,7 @@ class RLDXSkill:
         base_clip=None -> full base motion; base_clip=v -> clamp base_motion to [-v,v]
         (whole-body policy: never zero it). Returns execution status and robot
         proprioception; object contact and contact-derived grasp labels are omitted."""
+        self.grasp_rgb_frames = []
         self._load()
         # Start a fresh video buffer for this run() call (no-op if RLDX_VIDEO_DIR unset).
         self._frames = [] if self._video_dir is not None else None
@@ -300,6 +302,14 @@ class RLDXSkill:
                     prompt
                 )  # PER-SIM-STEP history (matches eval cadence)
                 self._capture_video_frame()  # OPTIONAL video (no-op if RLDX_VIDEO_DIR unset)
+            # Passive copies of RGB already rendered for VLA history. No extra
+            # simulator queries, actions or changes to the policy's history.
+            self.grasp_rgb_frames.append(
+                {
+                    camera: self._hist[-1][f"video.robot0_{camera}"].copy()
+                    for camera in ("agentview_left", "agentview_right", "eye_in_hand")
+                }
+            )
             if self.env.check_success():
                 status = "success"
                 break

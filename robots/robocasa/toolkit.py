@@ -24,7 +24,14 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import imageio.v2 as imageio
+
 from robots.robocasa import tools as robocasa_tools
+from robots.robocasa.grasp_feedback import (
+    GraspConfig,
+    VLMGraspEstimator,
+    sample_images,
+)
 from rpent.dashboard.events import DashboardEventSink
 from rpent.session import EnvState
 from rpent.tools import ToolResult, iter_tools
@@ -64,6 +71,7 @@ class RoboCasaToolkit(Toolkit):
         self._mode = mode
         self._attempt = 1
         self._attempts_per_session = max(0, int(attempts_per_session))
+        self._grasp_estimator = VLMGraspEstimator(GraspConfig.from_env())
         self.init_primitives(
             runtime_kwargs={
                 **runtime_kwargs,
@@ -150,6 +158,15 @@ class RoboCasaToolkit(Toolkit):
         result: dict[str, Any],
         elapsed_s: float,
     ) -> ToolResult:
+        grasp_images = []
+        grasp_audit = None
+        if command["action"] in {"rldx_skill", "rldx_arm"} and result.get("ok"):
+            grasp_images = sample_images(
+                self._primitives._rldx.grasp_rgb_frames,
+                self._grasp_estimator.config.max_frames,
+            )
+            feedback, grasp_audit = self._grasp_estimator.estimate(grasp_images)
+            result.update(feedback)
         frame_start = self._action_frame_cursor
         self._action_frame_cursor = self._primitives.recorded_frame_count()
         record = robocasa_tools.dump_state(
@@ -157,6 +174,12 @@ class RoboCasaToolkit(Toolkit):
             self._state,
             log={"command": command, "result": result, "elapsed_s": elapsed_s},
         )
+        if grasp_audit is not None:
+            self._state.save("vlm_grasp.json", grasp_audit, step=record.step_idx)
+            for im in grasp_images:
+                self._state.save(
+                    im.artifact, imageio.imread(im.data), step=record.step_idx
+                )
         if self._dashboard_events.enabled:
             try:
                 frames = self._primitives.frame_slice(frame_start)
@@ -216,6 +239,7 @@ class RoboCasaToolkit(Toolkit):
     def close(self) -> None:
         """Flush the agent-side video buffer through ``EnvState``."""
         super().close()
+        self._grasp_estimator.close()
         try:
             frames = self._primitives.stop_recording()
             if frames:

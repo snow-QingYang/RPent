@@ -128,6 +128,16 @@ VLA EXECUTION RULES (the single most important rule):
    VLA attempt. Never repeat an unchanged no-contact attempt indefinitely.
 5. The vla_desync flag in view_env_state tells you if the VLA history was
    invalidated. If True, the next VLA call will start fresh.
+
+VLA GRASP FEEDBACK:
+After rldx_skill / rldx_arm, log.result reports RGB-based VLM estimates:
+grasp_contact (both-finger contact now), grasped (holding now), grasp_detected
+(holding observed during the call), and grasp_obj (a visual object description).
+These are visual estimates, not simulator contact measurements or instance IDs.
+The VLM sees sampled frames; brief grasps may be missed. null means unknown,
+not false. Consult grasp_feedback for image evidence and uncertainty; unavailable
+means the visual check failed. Do not interpret unknown as a no-contact attempt.
+held_apart remains a finger-width heuristic, not confirmation of grasp success.
 """
 
 GRIPPER_RULES = """
