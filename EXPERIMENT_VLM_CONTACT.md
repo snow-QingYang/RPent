@@ -9,7 +9,7 @@ estimates. It is independent of the combined removal experiments E08/E09.
 
 ## Behavior
 
-After `rldx_skill` or `rldx_arm`, one VLM request estimates:
+After `rldx_skill` or `rldx_arm`, a VLM estimates:
 
 | Returned field | Meaning | Source |
 | --- | --- | --- |
@@ -22,6 +22,14 @@ Booleans can be `null` (unknown). The accompanying `grasp_feedback` contains
 `source="vlm"`, status, image evidence, and uncertainty. An API failure, invalid
 judgment or missing RGB produces `status="unavailable"` and unknown fields. It
 never substitutes simulator contact or the `held_apart` heuristic.
+
+Transient HTTP errors (408, 409, 429, 5xx), connection failures and timeouts retry
+the same RGB request, with at most three attempts and delays of one and two
+seconds. Retrying does not rerun the VLA or advance the simulator. A recovered
+request returns the normal visual judgment; an exhausted request remains
+unavailable. Authentication errors and invalid judgments are not retried.
+The timeout applies to each attempt; SDK retries are disabled to avoid nesting
+two retry loops.
 
 The VLA already renders left/right agent views and the wrist camera at 256×256.
 The implementation copies those RGB frames at chunk boundaries, then samples at
@@ -87,7 +95,8 @@ Do not mix smoke-test results with that evaluation.
 
 For each VLA call, `vlm_grasp.json/<step>.json` records the exact VLM prompt,
 model/settings, image references and SHA-256 hashes, response ID, usage, elapsed
-time and returned judgment. Corresponding `vlm_grasp_f*_*.png/<step>.png` files
+time, request attempts and returned judgment. Attempt records contain error types,
+HTTP status codes and retry delays. Corresponding `vlm_grasp_f*_*.png/<step>.png` files
 retain the RGB evidence. The schema is defined by `VisualGrasp` in
 `robots/robocasa/grasp_feedback.py`. Credentials and raw provider error text are
 not logged. Review unavailable judgments separately when reporting results.
@@ -102,6 +111,12 @@ It checks uncertainty/error handling, current versus historical grasp, the RGB-o
 request boundary, bounded temporal sampling, real tool dispatch and state replay,
 native success early stop, preserved task progress, and continuous VLA history.
 The fake simulator raises if the VLA requests simulator contact.
+
+Retry regression validation: all 164 RoboCasa unit tests passed. Injected HTTP
+502/503, rate limits, timeouts and connection failures recover using identical
+image payloads. The production tool-dispatch tests also inject a 502 and verify
+that recovery adds no VLA calls or simulator actions. Exhausted retries remain
+unknown, and permanent API errors make only one request.
 
 Real-component smoke evidence and its limitations are recorded separately from
 benchmark task success. GPU scheduling scripts and local environment paths are
@@ -119,4 +134,4 @@ simulator grasp-contact query was never triggered. The scripted planner called
 Both visual judgments were negative, consistent with the saved RGB: the gripper
 had not yet picked up the sponge. This validates integration and feedback routing,
 not grasp-classification accuracy or benchmark success. Native task success was
-false in this deliberately short smoke. No 160-episode evaluation has run.
+false in this deliberately short smoke.

@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 CAMERAS = ("agentview_left", "agentview_right", "eye_in_hand")
 PROMPT_VERSION = "robocasa-visual-grasp-v1"
+MAX_REQUEST_ATTEMPTS = 3
 SYSTEM_PROMPT = """Judge a robot gripper's contact and grasp from the supplied RGB
 sequence only. The three synchronized views at each frame are ordered in time
 within ONE VLA call. The last frame is the end of that call. Frames are sampled;
@@ -194,7 +195,7 @@ def unavailable(reason: str) -> dict[str, Any]:
 
 
 class VLMGraspEstimator:
-    """One bounded API request per completed VLA tool call; lazily own a client."""
+    """Estimate from fixed RGB with at most three API attempts per VLA call."""
 
     def __init__(self, config: GraspConfig, *, client: Any = None) -> None:
         self.config = config
@@ -244,17 +245,50 @@ class VLMGraspEstimator:
                 from openai import OpenAI
 
                 self.client = OpenAI(**_client_options(self.config))
-            response = self.client.responses.parse(
-                model=self.config.model,
-                reasoning={"effort": self.config.reasoning_effort},
-                input=[
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": content},
-                ],
-                text_format=VisualGrasp,
-                max_output_tokens=4096,
-                store=False,
-            )
+            from openai import APIConnectionError
+
+            audit["attempts"] = []
+            for attempt in range(1, MAX_REQUEST_ATTEMPTS + 1):
+                attempt_started = time.monotonic()
+                record: dict[str, Any] = {"attempt": attempt}
+                audit["attempts"].append(record)
+                try:
+                    response = self.client.responses.parse(
+                        model=self.config.model,
+                        reasoning={"effort": self.config.reasoning_effort},
+                        input=[
+                            {"role": "system", "content": SYSTEM_PROMPT},
+                            {"role": "user", "content": content},
+                        ],
+                        text_format=VisualGrasp,
+                        max_output_tokens=4096,
+                        store=False,
+                    )
+                except Exception as exc:
+                    status = getattr(exc, "status_code", None)
+                    transient = isinstance(
+                        exc, (APIConnectionError, TimeoutError, ConnectionError)
+                    ) or (
+                        isinstance(status, int)
+                        and (status in {408, 409, 429} or 500 <= status < 600)
+                    )
+                    record.update(
+                        status="error",
+                        error_type=type(exc).__name__,
+                        http_status=status,
+                        retryable=transient,
+                        elapsed_s=round(time.monotonic() - attempt_started, 3),
+                    )
+                    if not transient or attempt == MAX_REQUEST_ATTEMPTS:
+                        raise
+                    record["retry_delay_s"] = 2 ** (attempt - 1)
+                    time.sleep(record["retry_delay_s"])
+                else:
+                    record.update(
+                        status="ok",
+                        elapsed_s=round(time.monotonic() - attempt_started, 3),
+                    )
+                    break
             judgment = VisualGrasp.model_validate(response.output_parsed)
             references = {(im.frame, im.camera) for im in images}
             last_frame = max(im.frame for im in images)

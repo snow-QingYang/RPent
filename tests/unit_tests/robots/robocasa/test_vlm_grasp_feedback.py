@@ -6,8 +6,10 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
+import httpx
 import numpy as np
 import pytest
+from openai import APIConnectionError, APIStatusError, APITimeoutError
 
 from robots.robocasa import tools
 from robots.robocasa.grasp_feedback import (
@@ -50,15 +52,18 @@ def _judgment(current="no", previous="yes", frame=2):
 
 
 class FakeClient:
-    def __init__(self, judgment=None, error=None):
+    def __init__(self, judgment=None, error=None, errors=()):
         self.judgment = judgment or _judgment()
         self.error = error
+        self.errors = list(errors)
         self.requests = []
         self.responses = self
         self.closed = False
 
     def parse(self, **kwargs):
         self.requests.append(kwargs)
+        if self.errors:
+            raise self.errors.pop(0)
         if self.error:
             raise self.error
         return SimpleNamespace(
@@ -126,7 +131,8 @@ def test_vlm_can_use_a_provider_independent_of_the_planner(monkeypatch):
 
 
 @pytest.mark.parametrize("error", [TimeoutError("secret"), RuntimeError("secret")])
-def test_unavailable_returns_unknown_and_redacts_exception(error):
+def test_unavailable_returns_unknown_and_redacts_exception(error, monkeypatch):
+    monkeypatch.setattr("robots.robocasa.grasp_feedback.time.sleep", lambda _: None)
     payload, audit = VLMGraspEstimator(
         GraspConfig(), client=FakeClient(error=error)
     ).estimate(_images())
@@ -135,6 +141,58 @@ def test_unavailable_returns_unknown_and_redacts_exception(error):
         payload[k] is None
         for k in ("grasped", "grasp_contact", "grasp_detected", "grasp_obj")
     )
+    assert "secret" not in json.dumps(audit)
+
+
+def _api_error(status):
+    return APIStatusError(
+        "secret provider error",
+        response=httpx.Response(
+            status, request=httpx.Request("POST", "https://example.test/v1/responses")
+        ),
+        body=None,
+    )
+
+
+@pytest.mark.parametrize("status", [408, 409, 429, 500, 502, 503, 504])
+def test_transient_http_error_retries_same_rgb_then_returns_available(
+    status, monkeypatch
+):
+    delays = []
+    monkeypatch.setattr("robots.robocasa.grasp_feedback.time.sleep", delays.append)
+    client = FakeClient(errors=[_api_error(status), _api_error(status)])
+    payload, audit = VLMGraspEstimator(GraspConfig(), client=client).estimate(_images())
+    assert payload["grasp_feedback"]["status"] == "ok"
+    assert client.requests[0] == client.requests[1] == client.requests[2]
+    assert delays == [1, 2]
+    assert [x["status"] for x in audit["attempts"]] == ["error", "error", "ok"]
+    assert [x["http_status"] for x in audit["attempts"][:2]] == [status, status]
+    assert "error_type" not in audit  # A recovered request is a usable judgment.
+    assert "secret" not in json.dumps(audit)
+
+
+@pytest.mark.parametrize("kind", [APIConnectionError, APITimeoutError])
+def test_transport_failure_is_retried(kind, monkeypatch):
+    monkeypatch.setattr("robots.robocasa.grasp_feedback.time.sleep", lambda _: None)
+    client = FakeClient(
+        errors=[kind(request=httpx.Request("POST", "https://example.test"))]
+    )
+    payload, _ = VLMGraspEstimator(GraspConfig(), client=client).estimate(_images())
+    assert len(client.requests) == 2
+    assert payload["grasp_feedback"]["status"] == "ok"
+
+
+@pytest.mark.parametrize("status,attempts", [(502, 3), (400, 1), (401, 1), (403, 1)])
+def test_exhausted_or_permanent_error_stays_unknown(status, attempts, monkeypatch):
+    delays = []
+    monkeypatch.setattr("robots.robocasa.grasp_feedback.time.sleep", delays.append)
+    client = FakeClient(error=_api_error(status))
+    payload, audit = VLMGraspEstimator(GraspConfig(), client=client).estimate(_images())
+    assert len(client.requests) == attempts
+    assert len(delays) == attempts - 1
+    assert audit["http_status"] == status
+    assert payload["grasp_feedback"]["status"] == "unavailable"
+    assert payload["grasped"] is None
     assert "secret" not in json.dumps(audit)
 
 
@@ -182,8 +240,9 @@ def test_sampling_keeps_last_frame_and_bounds_request_size():
 
 @pytest.mark.parametrize("method", ["rldx_skill", "rldx_arm"])
 def test_production_dispatch_preserves_progress_success_and_history(
-    execution, tmp_path, method
+    execution, tmp_path, method, monkeypatch
 ):
+    monkeypatch.setattr("robots.robocasa.grasp_feedback.time.sleep", lambda _: None)
     primitives, env, vla = execution
     env.success_after = 1
     env.progress["grasped"] = "native_progress_must_stay"
@@ -198,7 +257,9 @@ def test_production_dispatch_preserves_progress_success_and_history(
     toolkit._mode = "evaluation"
     toolkit._primitives = primitives
     toolkit._action_frame_cursor = 0
-    client = FakeClient(_judgment("unknown", "unknown", frame=1))
+    client = FakeClient(
+        _judgment("unknown", "unknown", frame=1), errors=[_api_error(502)]
+    )
     toolkit._grasp_estimator = VLMGraspEstimator(GraspConfig(), client=client)
     toolkit._register_robocasa_tools()
     tools.dump_state(primitives, state)
@@ -220,7 +281,9 @@ def test_production_dispatch_preserves_progress_success_and_history(
     assert result["grasped"] is None
     assert first["task_progress"] == env.progress
     assert first["success"] is True
-    assert len(env.actions) == len(vla.calls) == len(client.requests) == 1
+    assert len(env.actions) == len(vla.calls) == 1
+    assert len(client.requests) == 2  # Retry the images, not the VLA action.
+    assert client.requests[0] == client.requests[1]
 
     second = toolkit.execute_tool(
         method,
@@ -237,7 +300,7 @@ def test_production_dispatch_preserves_progress_success_and_history(
     assert primitives._rldx.grasp_rgb_frames[0]["eye_in_hand"][0, 0, 0] == 2
     previous = toolkit.execute_tool("view_env_state", {"step": 1}).data
     assert previous["log"]["result"] == result
-    assert len(client.requests) == 2  # Reading history must not run the VLM again.
+    assert len(client.requests) == 3  # Reading history must not run the VLM again.
     saved = json.loads((tmp_path / "run" / "states.json").read_text())
     assert saved["steps"][1]["result"] == result
     assert state.load("vlm_grasp.json", step=1)["feedback"]["grasped"] is None
