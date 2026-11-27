@@ -230,6 +230,11 @@ def _add_cli_args(parser: argparse.ArgumentParser, use_dashboard: bool) -> None:
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
+        "--mobiagent2-scene-init",
+        action="store_true",
+        help="Use the archived MobiAgent2 scene initialization in the local RoboCasa service.",
+    )
+    parser.add_argument(
         "--auto-merge-memory",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -344,6 +349,7 @@ def _spawn_env_server(
     Returns ``(daemon, rpc)`` — the daemon is ``None`` when an external
     endpoint was attached (the caller must not own it).
     """
+    mobiagent2_scene_init = getattr(args, "mobiagent2_scene_init", False)
     if args.env_endpoint is None:
         host, port = "127.0.0.1", pick_free_port()
         daemon = ProcessDaemon(
@@ -357,6 +363,7 @@ def _spawn_env_server(
                 args.split,
                 "--seed",
                 str(args.seed),
+                *(["--mobiagent2-scene-init"] if mobiagent2_scene_init else []),
                 "--transport",
                 "http",
                 "--host",
@@ -376,11 +383,14 @@ def _spawn_env_server(
                 # Standard RPent evaluation uses --seed directly. Do not let a
                 # stale variable from legacy paired-scene runs change the reset.
                 "RLDX_RESET_SEED": "",
+                **({"PYTHONHASHSEED": "0"} if mobiagent2_scene_init else {}),
             },
             log_path=str(Path(output_dir) / "env_server.log"),
         )
         daemon.start()
         return daemon, HttpRpcClient(f"http://{host}:{port}")
+    if mobiagent2_scene_init:
+        raise ValueError("--mobiagent2-scene-init requires a local RoboCasa service")
     return None, make_rpc_client(args.env_endpoint)
 
 
