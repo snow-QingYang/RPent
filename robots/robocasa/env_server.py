@@ -22,6 +22,10 @@ import sys
 
 import numpy as np
 
+from robots.robocasa.reproducibility import (
+    install_stable_counter_regions,
+    seed_global_randomness,
+)
 from rpent.robots.components.action_spec import box_action_spec
 from rpent.robots.components.env_facade_base import BaseEnvFacade
 from rpent.utils.logging import get_logger
@@ -98,6 +102,11 @@ class RoboCasaEnvFacade(MainThreadServeMixin, BaseEnvFacade):
         self.seed = seed
         self.cameras = list(cameras) if cameras else list(DEFAULT_CAMS)
         self.camera_h, self.camera_w = camera_h, camera_w
+        self._reset_count = 0
+
+        install_stable_counter_regions()
+        if seed is not None:
+            seed_global_randomness(seed)
 
         controller_config = load_composite_controller_config(
             controller=None, robot="PandaOmron"
@@ -204,6 +213,8 @@ class RoboCasaEnvFacade(MainThreadServeMixin, BaseEnvFacade):
         # (random.seed + np.random.seed + robosuite env.rng/seed) BEFORE reset. Lets the
         # hybrid run on the IDENTICAL reset layouts fullshot was scored on (true paired
         # comparison). The eval formula: episode_seed = (run_seed + env_idx)*100000 + episode_id.
+        reset_index = getattr(self, "_reset_count", 0)
+        self._reset_count = reset_index + 1
         rs_env = os.environ.get("RLDX_RESET_SEED")
         if rs_env:
             import random
@@ -215,6 +226,8 @@ class RoboCasaEnvFacade(MainThreadServeMixin, BaseEnvFacade):
                 self.env.seed = sd
             if hasattr(self.env, "rng"):
                 self.env.rng = np.random.default_rng(sd)
+        elif self.seed is not None:
+            seed_global_randomness(self.seed + reset_index)
         return self.env.reset()
 
     def step(self, flat_action):
