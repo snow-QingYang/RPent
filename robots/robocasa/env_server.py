@@ -22,8 +22,7 @@ import sys
 
 import numpy as np
 
-from robots.robocasa.scene_initialization import (
-    SCENE_PROTOCOL,
+from robots.robocasa.reproducibility import (
     install_stable_counter_regions,
     seed_global_randomness,
 )
@@ -92,7 +91,6 @@ class RoboCasaEnvFacade(MainThreadServeMixin, BaseEnvFacade):
         camera_w=256,
         cameras=None,
         use_camera_obs=False,
-        mobiagent2_scene_init=False,
     ):
         super().__init__()
         import robocasa  # noqa: F401 — registers robocasa envs
@@ -104,16 +102,11 @@ class RoboCasaEnvFacade(MainThreadServeMixin, BaseEnvFacade):
         self.seed = seed
         self.cameras = list(cameras) if cameras else list(DEFAULT_CAMS)
         self.camera_h, self.camera_w = camera_h, camera_w
+        self._reset_count = 0
 
-        self._startup_reset_index = 0 if mobiagent2_scene_init else None
-        if mobiagent2_scene_init:
-            if os.environ.get("RLDX_RESET_SEED"):
-                raise ValueError(
-                    "MobiAgent2 scene initialization conflicts with RLDX_RESET_SEED"
-                )
-            install_stable_counter_regions()
+        install_stable_counter_regions()
+        if seed is not None:
             seed_global_randomness(seed)
-            logger.info("Using %s scene initialization (seed=%d)", SCENE_PROTOCOL, seed)
 
         controller_config = load_composite_controller_config(
             controller=None, robot="PandaOmron"
@@ -215,18 +208,13 @@ class RoboCasaEnvFacade(MainThreadServeMixin, BaseEnvFacade):
 
     # ---- lifecycle ----
     def reset(self):
-        if self._startup_reset_index is not None:
-            # The client and the primitives each reset once during startup.
-            if self._startup_reset_index < 2:
-                seed_global_randomness(self.seed + self._startup_reset_index)
-            observation = self.env.reset()
-            self._startup_reset_index += 1
-            return observation
         # RLDX_RESET_SEED=<episode_seed> -> reproduce the EXACT scene the fullshot eval
         # generated for that episode, seeded the SAME way as the eval's VideoRecordingWrapper
         # (random.seed + np.random.seed + robosuite env.rng/seed) BEFORE reset. Lets the
         # hybrid run on the IDENTICAL reset layouts fullshot was scored on (true paired
         # comparison). The eval formula: episode_seed = (run_seed + env_idx)*100000 + episode_id.
+        reset_index = getattr(self, "_reset_count", 0)
+        self._reset_count = reset_index + 1
         rs_env = os.environ.get("RLDX_RESET_SEED")
         if rs_env:
             import random
@@ -238,6 +226,8 @@ class RoboCasaEnvFacade(MainThreadServeMixin, BaseEnvFacade):
                 self.env.seed = sd
             if hasattr(self.env, "rng"):
                 self.env.rng = np.random.default_rng(sd)
+        elif self.seed is not None:
+            seed_global_randomness(self.seed + reset_index)
         return self.env.reset()
 
     def step(self, flat_action):
@@ -467,7 +457,6 @@ def main():
     p.add_argument("--task-name", default="OpenDrawer")
     p.add_argument("--split", default="target")
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--mobiagent2-scene-init", action="store_true")
     args = p.parse_args()
 
     if args.cuda_device is not None:
@@ -502,7 +491,6 @@ def main():
         args.task_name,
         split=args.split,
         seed=args.seed,
-        mobiagent2_scene_init=args.mobiagent2_scene_init,
     )
     facade.serve(
         transport=args.transport,

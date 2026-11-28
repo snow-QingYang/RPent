@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
-source "${RPENT_ROBOCASA_ENV:-./activate_env.sh}"
-export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+source ./activate_env.sh
 
 # Edit the GPU list here, or pass --gpus 0,1,2,3.
 GPUS=${GPUS:-0,1,2,3,4,5,6,7}
@@ -11,7 +10,7 @@ DRY_RUN=0
 if [[ ${1:-} == --dry-run ]]; then DRY_RUN=1; shift; fi
 (($# == 0)) || { echo 'Usage: bash eval_composite.sh [--gpus 0,1,2,3] [--dry-run]' >&2; exit 2; }
 IFS=, read -r -a GPU_IDS <<< "$GPUS"
-OUTPUT=${OUTPUT:-$PWD/runs/composite_mobiagent2_scene}
+OUTPUT=${OUTPUT:-$PWD/runs/composite_main}
 export RLDX_MAX_CHUNKS=40 RLDX_SETTLE_PATIENCE=999 RLDX_ACTION_STEPS_PER_CHUNK=8
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 unset RLDX_RESET_SEED CUDA_VISIBLE_DEVICES MUJOCO_EGL_DEVICE_ID
@@ -34,7 +33,7 @@ worker() {
         for seed in {1..5}; do
             if (( count++ % ${#GPU_IDS[@]} != index )); then continue; fi
             out="$OUTPUT/$split/${task}_s$seed"
-            cmd=(rpent --robot robocasa --task-name "$task" --split target --seed "$seed" --mobiagent2-scene-init
+            cmd=(rpent --robot robocasa --task-name "$task" --split target --seed "$seed"
                 --vla-model-path ./checkpoints/rldx-1-ft-rc365 --cuda-device "${GPU_IDS[$index]}"
                 --planner codex --model gpt-6-astra --reasoning-effort xhigh
                 --max-turns 100 --planner-timeout-s 3600

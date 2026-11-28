@@ -186,9 +186,8 @@ def test_target50_runtime_protocol_is_frozen():
     }
 
 
-@pytest.mark.parametrize("aligned", [False, True])
 def test_spawned_environment_uses_cli_seed_and_clears_legacy_override(
-    tmp_path, monkeypatch, aligned
+    tmp_path, monkeypatch
 ):
     captured = {}
 
@@ -208,7 +207,6 @@ def test_spawned_environment_uses_cli_seed_and_clears_legacy_override(
         split="target",
         seed=7,
         cuda_device=0,
-        mobiagent2_scene_init=aligned,
     )
 
     daemon, client = robot_spec._spawn_env_server(args, tmp_path)
@@ -216,8 +214,6 @@ def test_spawned_environment_uses_cli_seed_and_clears_legacy_override(
     seed_index = captured["cmd"].index("--seed")
     assert captured["cmd"][seed_index + 1] == "7"
     assert captured["env_overrides"]["RLDX_RESET_SEED"] == ""
-    assert ("--mobiagent2-scene-init" in captured["cmd"]) is aligned
-    assert captured["env_overrides"].get("PYTHONHASHSEED") == ("0" if aligned else None)
     assert captured["started"] is True
     assert daemon is not None
     assert client == "http://127.0.0.1:43210"
@@ -720,35 +716,3 @@ def test_v2_local_selection_round_trip_with_no_reads(
     summary, errors = validate_results(tmp_path / "results")
     assert summary["valid_cells"] == 0
     assert any("OpenDrawer_s1/" in error for error in errors)
-
-
-def test_mobiagent2_startup_resets_reseed_globals_without_replacing_simulator_rng(
-    monkeypatch,
-):
-    from robots.robocasa import env_server
-
-    calls = []
-    rng = object()
-    facade = env_server.RoboCasaEnvFacade.__new__(env_server.RoboCasaEnvFacade)
-    facade.seed = 4
-    facade._startup_reset_index = 0
-    facade.env = SimpleNamespace(rng=rng, reset=lambda: calls.append("reset") or rng)
-    monkeypatch.setattr(
-        env_server, "seed_global_randomness", lambda seed: calls.append(seed)
-    )
-
-    for _ in range(3):
-        assert facade.reset() is rng
-    assert calls == [4, "reset", 5, "reset", "reset"]
-    assert facade.env.rng is rng
-
-
-def test_mobiagent2_counter_regions_have_stable_geometry_order():
-    from robots.robocasa.scene_initialization import _canonical_regions
-
-    left = {"offset": (-1, 0), "size": (2, 3)}
-    right = {"offset": (1, 0), "size": (2, 3)}
-    assert _canonical_regions({"geom_0": right, "geom_1": left}) == {
-        "geom_0": left,
-        "geom_1": right,
-    }
