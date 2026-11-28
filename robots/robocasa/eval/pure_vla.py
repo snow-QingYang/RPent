@@ -21,6 +21,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from robots.robocasa.reproducibility import (
+    SCENE_PROTOCOL,
+    install_stable_counter_regions,
+    seed_global_randomness,
+)
 from rpent.utils.logging import get_logger
 
 logger = get_logger("pure_vla")
@@ -217,8 +222,7 @@ def _environment_rng(seed: int):
     import numpy as np
 
     python_state, numpy_state = random.getstate(), np.random.get_state()
-    random.seed(seed)
-    np.random.seed(seed)
+    seed_global_randomness(seed)
     try:
         yield
     finally:
@@ -275,6 +279,7 @@ def _make_recorded_env(record: EpisodeRecord, task_name: str, seed: int):
         original_native_reset.append(original_reset)
 
         def capture_reset(*args, **reset_kwargs):
+            seed_global_randomness(seed + record.native_reset_calls)
             raw = original_reset(*args, **reset_kwargs)
             record.native_reset_calls += 1
             constructor_raw.update(
@@ -285,6 +290,7 @@ def _make_recorded_env(record: EpisodeRecord, task_name: str, seed: int):
         env.reset = capture_reset
         return env
 
+    install_stable_counter_regions()
     gym_wrapper.create_env = create_and_capture
     try:
         with _environment_rng(seed):
@@ -296,6 +302,8 @@ def _make_recorded_env(record: EpisodeRecord, task_name: str, seed: int):
                 camera_heights=256,
                 camera_depths=False,
             )
+            # Match MobiAgent2 / RPent's two startup resets (seed+0, seed+1).
+            base.env.reset()
     except BaseException:
         for env in native_instance:
             env.close()
@@ -304,7 +312,7 @@ def _make_recorded_env(record: EpisodeRecord, task_name: str, seed: int):
         gym_wrapper.create_env = original_create
         for env, reset in zip(native_instance, original_native_reset, strict=True):
             env.reset = reset
-    if record.native_reset_calls != 1 or not constructor_raw:
+    if record.native_reset_calls != 2 or not constructor_raw:
         base.close()
         raise RuntimeError("Native Gym constructor reset protocol changed")
     first_observation = base.get_observation(constructor_raw)
@@ -684,7 +692,8 @@ def run_episode(args: argparse.Namespace) -> dict[str, Any]:
                     "wrapper_reset_calls": record.reset_calls,
                     "first_reset_reuses_constructor_observation": True,
                     "global_environment_rng_seed": args.seed,
-                    "baseline_global_rng_equivalence": "not_claimed",
+                    "scene_protocol": SCENE_PROTOCOL,
+                    "baseline_global_rng_equivalence": "aligned_robocasa_stable_regions_v1",
                     "video_reset_seed_override": False,
                     "python_hash_seed": os.environ.get("PYTHONHASHSEED"),
                 },
